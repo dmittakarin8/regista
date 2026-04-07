@@ -115,6 +115,7 @@ This sets up everything Regista needs inside your project:
 
 ```
 your-project/
+├── AGENTS.md                         # Orchestrator contract template — customize this
 ├── .pi/
 │   ├── agents/
 │   │   └── _example.md              # Example agent format — your reference
@@ -128,6 +129,8 @@ your-project/
 Pi auto-discovers extensions in `.pi/extensions/`, so the next time you open Pi in this directory, Regista is loaded and the `distribute` tool is available. No extra registration step needed.
 
 No agents exist yet — just the structure. Files prefixed with `_` are templates, not real agents.
+
+`AGENTS.md` is scaffolded too. Keep it short: it should define the orchestrator contract for the project, not restate all project documentation. The default template gives you a generic routing policy plus placeholder project rules to customize.
 
 ### 3. Create Your Agents
 
@@ -156,7 +159,7 @@ That's it. From now on, every time you open Pi in this project:
 
 You don't need to say "use distribute" — Pi knows about the team automatically (that's what `autoInject: true` does in your config). Just talk to Pi normally.
 
-Regista also injects a default delegation policy. By default (`delegationStyle: "balanced"`), Pi is told to break multi-step work into small bounded tasks, prefer `parallel` for independent work, and prefer `chain` when one specialist needs another specialist's output.
+Regista also injects a default distribution policy. By default (`distributionStyle: "balanced"`), Pi is told to break multi-step work into small bounded tasks, prefer `parallel` for independent work, and prefer `chain` when one specialist needs another specialist's output.
 
 ```
 You: "Add retry logic to the API client and write tests for it"
@@ -170,7 +173,7 @@ Both work in parallel. Results come back. Pi reports to you.
 
 Leaf specialists still do not redistribute work themselves. If a specialist concludes that another specialist should continue, it should return that through `submit_result` as a structured follow-up recommendation, and Pi remains responsible for the next handoff.
 
-If you'd rather control delegation yourself, set `autoInject` to `false` in `.pi/regista.json`. The `distribute` tool stays available — you just have to tell Pi when to use it.
+If you'd rather control distribution yourself, set `autoInject` to `false` in `.pi/regista.json`. The `distribute` tool stays available — you just have to tell Pi when to use it.
 
 ### Continuing The Same Job
 
@@ -238,6 +241,8 @@ fix bugs, and add features. Write clean, working code.
 - **name** — identifier, matches the filename
 - **description** — Pi reads this to decide which agent gets which task
 - **model** — which LLM runs this agent (must be registered in Pi)
+- **review_model** — optional second model for bounded pair review on this role
+- **max_review_rounds** — optional cap for reviewer revision loops; default `1`
 - **tools** — exactly which tools this agent can use. No more, no less.
 - **thinking** — reasoning level: off, minimal, low, medium, high, xhigh
 
@@ -248,6 +253,48 @@ The body is the system prompt — project-specific context, conventions, instruc
 **Adding agents:** create a new `.md` file in `.pi/agents/`. Regista discovers agents by scanning that directory.
 
 **Removing agents:** delete the file.
+
+## Pair Review
+
+Regista can run a bounded two-model workflow for any specialist role without duplicating agent files. Add `review_model` to an agent's frontmatter to enable it.
+
+```markdown
+---
+name: developer
+description: Implements features and fixes bugs
+model: openai/gpt-5.4
+review_model: anthropic/claude-opus-4-6
+max_review_rounds: 1
+tools: read, write, edit, bash, grep, find
+thinking: medium
+---
+```
+
+How it works:
+
+- the primary model does the work
+- the reviewer model checks for material issues only
+- if the reviewer finds material issues, the primary gets a bounded revision pass
+- review stops when the work is approved or the round cap is reached
+
+This is intentionally not an open-ended loop. Regista treats pair review as a bounded check, not a perfection chase.
+
+## AGENTS.md Template
+
+Regista scaffolds a root `AGENTS.md` file on `regista init`. This file is optional for basic use, but strongly recommended if you want consistent orchestration behavior across projects.
+
+Keep it generic. The goal is to define:
+
+- what the orchestrator should and should not do itself
+- when to use single-agent, chain, and parallel distribution
+- how follow-up routing should work after distributed results
+- a short `Project Rules` section for repo-specific routing constraints
+
+The scaffolded template includes generic example rules:
+
+- use the project's supported query or diagnostic tooling instead of ad-hoc access when such tooling exists
+- after code changes, always route to QA
+- design, architecture, or interface-contract changes should go through the relevant specialist first
 
 ## When You Get Involved
 
@@ -270,7 +317,7 @@ That's when Regista escalates to you. Not before.
   "steerGraceMs": 60000,           // 60 seconds
   "maxDistributionsPerRootTask": 20,
   "autoInject": true,
-  "delegationStyle": "balanced",
+  "distributionStyle": "balanced",
   "agentTimeouts": {
     "architect": { "wallClockTimeoutMs": 600000 }
   }
@@ -283,8 +330,8 @@ That's when Regista escalates to you. Not before.
 | `idleTimeoutMs` | 3 min | Kill if no output for this long |
 | `steerGraceMs` | 60s | How long an agent gets to finish up after hitting its time limit |
 | `maxDistributionsPerRootTask` | 20 | Hard cap on agent runs within a single job |
-| `autoInject` | `true` | Regista automatically tells Pi about your agents at the start of every turn, so Pi uses `distribute` on its own without you having to ask. Set to `false` if you want to control when Pi delegates — the `distribute` tool stays available either way, you just have to tell Pi to use it yourself. |
-| `delegationStyle` | `"balanced"` | How strongly Regista pushes Pi to decompose work before delegating. `light` splits only when boundaries are obvious. `balanced` prefers a few bounded tasks for multi-step work. `aggressive` strongly favors small specialist tasks and parallel fan-out when safe. |
+| `autoInject` | `true` | Regista automatically tells Pi about your agents at the start of every turn, so Pi uses `distribute` on its own without you having to ask. Set to `false` if you want to control when Pi distributes — the `distribute` tool stays available either way, you just have to tell Pi to use it yourself. |
+| `distributionStyle` | `"balanced"` | How strongly Regista pushes Pi to decompose work before distributing. `light` splits only when boundaries are obvious. `balanced` prefers a few bounded tasks for multi-step work. `aggressive` strongly favors small specialist tasks and parallel fan-out when safe. Regista still accepts the legacy `delegationStyle` key for compatibility. |
 | `agentTimeouts` | `{}` | Per-agent timeout overrides |
 
 ## The Ledger

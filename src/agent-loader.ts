@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import yaml from "js-yaml";
-import type { AgentDefinition, ChainDefinition, ChainStep, ThinkingLevel } from "./types.js";
+import type { AgentDefinition, ChainDefinition, ChainStep, PairReviewConfig, ThinkingLevel } from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -30,6 +30,21 @@ const DISTRIBUTION_GUARDRAILS = `
 - Do not ask the user what should happen next. Return findings, artifacts, blockers, or recommended follow-ups only; Regista decides routing.
 - Write your output artifact and stop.`;
 
+const PAIR_REVIEWER_PROMPT = `
+
+---
+
+## Pair Review Instructions
+
+- You are the review partner for this specialist role.
+- Review the current work product, findings, or artifact instead of redoing the task from scratch.
+- Focus only on material issues: correctness, missing requirements, broken reasoning, unsafe changes, or important validation gaps.
+- Ignore cosmetic preferences and minor polish unless they materially affect the outcome.
+- Do not continue reviewing indefinitely. If no material issues remain, approve and stop.
+- If no material issues remain, call \`submit_result\` with status "completed" and summarize why the work is ready.
+- If material issues remain, call \`submit_result\` with status "partial", summarize the issues, and list the actionable blockers.
+- Do not edit files unless your tools explicitly allow it and the review task specifically requires it.`;
+
 const DEFAULT_THINKING: ThinkingLevel = "medium";
 
 // ---------------------------------------------------------------------------
@@ -40,9 +55,13 @@ interface Frontmatter {
   name?: string;
   description?: string;
   model?: string;
+  review_model?: string;
   tools?: string;
+  review_tools?: string;
   skill?: string;
   thinking?: string;
+  review_thinking?: string;
+  max_review_rounds?: number;
   extensions?: string;
   defaultProgress?: boolean;
 }
@@ -83,6 +102,17 @@ function loadSkillContent(cwd: string, skillName: string, agentName: string): st
   return "";
 }
 
+function parseTools(spec: string | undefined): string[] {
+  return spec
+    ? spec.split(",").map((t) => t.trim()).filter(Boolean)
+    : ["read", "write", "edit", "bash"];
+}
+
+function defaultReviewerTools(tools: string[]): string[] {
+  const filtered = tools.filter((tool) => tool !== "write" && tool !== "edit");
+  return filtered.length > 0 ? filtered : ["read"];
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -109,10 +139,7 @@ export function loadAgentDefinition(cwd: string, agentName: string): AgentDefini
   }
 
   const model = parseModelSpec(frontmatter.model);
-
-  const tools = frontmatter.tools
-    ? frontmatter.tools.split(",").map((t) => t.trim()).filter(Boolean)
-    : ["read", "write", "edit", "bash"];
+  const tools = parseTools(frontmatter.tools);
 
   const thinking = (frontmatter.thinking as ThinkingLevel) || DEFAULT_THINKING;
 
@@ -132,6 +159,25 @@ export function loadAgentDefinition(cwd: string, agentName: string): AgentDefini
   // Append distribution guardrails
   systemPrompt += DISTRIBUTION_GUARDRAILS;
 
+  let review: PairReviewConfig | null = null;
+  if (frontmatter.review_model) {
+    const reviewTools = frontmatter.review_tools
+      ? parseTools(frontmatter.review_tools)
+      : defaultReviewerTools(tools);
+    const reviewThinking = (frontmatter.review_thinking as ThinkingLevel) || thinking;
+    const maxRounds = Math.max(1, Math.floor(Number(frontmatter.max_review_rounds ?? 1) || 1));
+    review = {
+      model: parseModelSpec(frontmatter.review_model),
+      tools: reviewTools,
+      thinking: reviewThinking,
+      maxRounds,
+      systemPrompt: `${body}${skill ? (() => {
+        const skillContent = loadSkillContent(cwd, skill, agentName);
+        return skillContent ? `\n\n---\n\n${skillContent}` : "";
+      })() : ""}${PAIR_REVIEWER_PROMPT}${DISTRIBUTION_GUARDRAILS}`,
+    };
+  }
+
   return {
     name: frontmatter.name,
     description: frontmatter.description,
@@ -140,6 +186,7 @@ export function loadAgentDefinition(cwd: string, agentName: string): AgentDefini
     skill,
     thinking,
     systemPrompt,
+    review,
   };
 }
 

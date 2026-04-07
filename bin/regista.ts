@@ -21,9 +21,69 @@ const DEFAULT_CONFIG = {
   maxDistributionsPerSession: 20,
   maxDistributionsPerRootTask: 20,
   autoInject: true,
+  distributionStyle: "balanced",
   delegationStyle: "balanced",
   agentTimeouts: {},
 };
+
+const AGENTS_TEMPLATE = `# AGENTS.md — Orchestrator Directives
+
+> Loaded automatically as project context.
+
+## Core Identity
+
+You are the **Orchestrator** for this project.
+
+Do not do specialist work yourself when a matching specialist exists. Route specialist work through Regista.
+
+## Active Delegation System
+
+This project uses **Regista** as its orchestration layer.
+
+Use the active Regista distribution tool for specialist work.
+Do not invent a second distribution mechanism.
+
+Project agents live under [\`.pi/agents\`](./.pi/agents).
+
+## Routing Rules
+
+1. Classify the task from the request itself.
+2. For single-domain work, route one specialist.
+3. For multi-step dependent work, use chain mode.
+4. For independent work items, use parallel mode.
+5. Include full context in every handoff: paths, constraints, prior decisions, expected output, and validation commands.
+
+## Mandatory Distribution
+
+- Do not run non-trivial diagnosis, implementation, testing, or research yourself when a matching specialist exists.
+- The orchestrator may do only lightweight triage itself: read the request, inspect distributed outputs, inspect agent definitions, and choose the next specialist.
+- If the work needs more than one command, more than one subsystem, or any root-cause analysis, distribute it first.
+
+## Post-Result Routing Loop
+
+After every distributed result:
+1. Review the result yourself.
+2. Decide whether the user's goal is complete.
+3. If the next specialist is clear, distribute immediately.
+4. Ask the user only for real product decisions or unresolved ambiguity.
+
+The orchestrator owns follow-up routing.
+
+## Runtime Contract
+
+- Specialists do not distribute.
+- Specialists may recommend follow-up specialists in their result.
+- Keep specialist tasks bounded and artifact-driven.
+- No background jobs or long-lived shells inside specialist runs.
+
+## Project Rules
+
+Replace these examples with project-specific rules:
+
+- Use the project's supported query, database, or diagnostic tooling instead of ad-hoc access when such tooling exists.
+- After code changes, always route to QA.
+- Design, architecture, or interface-contract changes should go through the relevant design or architecture specialist first.
+`;
 
 // ---------------------------------------------------------------------------
 // init command
@@ -46,6 +106,12 @@ function cmdInit(): void {
     created.push(".pi/agents/");
   }
 
+  const agentsFilePath = path.join(root, "AGENTS.md");
+  if (!fs.existsSync(agentsFilePath)) {
+    fs.writeFileSync(agentsFilePath, AGENTS_TEMPLATE + "\n");
+    created.push("AGENTS.md");
+  }
+
   // regista.json
   const configPath = path.join(piDir, "regista.json");
   if (!fs.existsSync(configPath)) {
@@ -60,6 +126,9 @@ function cmdInit(): void {
 name: example
 description: Short description of what this agent does
 model: anthropic/claude-sonnet-4-6
+# Optional pair-review model:
+# review_model: provider/another-model-id
+# max_review_rounds: 1
 tools: read, write, edit, bash, grep, find
 thinking: medium
 ---

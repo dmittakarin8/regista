@@ -1,14 +1,28 @@
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 export type DelegationStyle = "light" | "balanced" | "aggressive";
 
+export interface ModelSpec {
+  provider: string;
+  modelId: string;
+}
+
+export interface PairReviewConfig {
+  model: ModelSpec;
+  tools: string[];
+  thinking: ThinkingLevel;
+  maxRounds: number;
+  systemPrompt: string;
+}
+
 export interface AgentDefinition {
   name: string;
   description: string;
-  model: { provider: string; modelId: string };
+  model: ModelSpec;
   tools: string[];
   skill: string | null;
   thinking: ThinkingLevel;
   systemPrompt: string;
+  review: PairReviewConfig | null;
 }
 
 export interface ChainStep {
@@ -35,6 +49,17 @@ export interface SubmitResultPayload {
     task?: string;
   }>;
 }
+
+export interface PairReviewCycle {
+  reviewer: RunResult;
+  revision?: RunResult;
+}
+
+export type PairReviewOutcome =
+  | "approved"
+  | "max_rounds_reached"
+  | "reviewer_failed"
+  | "primary_failed";
 
 export interface UsageStats {
   input: number;
@@ -66,6 +91,8 @@ export interface RunResult {
   continuedFromRootTaskId?: string;
   errorMessage?: string;
   steerAttempted: boolean;
+  pairReviewCycles?: PairReviewCycle[];
+  pairReviewOutcome?: PairReviewOutcome;
 }
 
 export interface ChainResult {
@@ -82,6 +109,7 @@ export interface OrchestratorConfig {
   maxDistributionsPerSession: number;
   maxDistributionsPerRootTask?: number;
   autoInject?: boolean;
+  distributionStyle?: DelegationStyle;
   delegationStyle?: DelegationStyle;
   agentTimeouts?: Record<string, { wallClockTimeoutMs?: number; idleTimeoutMs?: number }>;
 }
@@ -93,6 +121,7 @@ export const DEFAULT_CONFIG: OrchestratorConfig = {
   maxDistributionsPerSession: 20,
   maxDistributionsPerRootTask: 20,
   autoInject: true,
+  distributionStyle: "balanced",
   delegationStyle: "balanced",
   agentTimeouts: {},
 };

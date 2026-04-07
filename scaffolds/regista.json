@@ -4,6 +4,6 @@
   "steerGraceMs": 60000,
   "maxDistributionsPerSession": 20,
   "maxDistributionsPerRootTask": 20,
-  "delegationStyle": "balanced",
+  "distributionStyle": "balanced",
   "agentTimeouts": {}
 }

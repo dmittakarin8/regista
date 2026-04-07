@@ -17,7 +17,15 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import * as path from "node:path";
 
-import type { AgentDefinition, RunResult, SessionConfig, UsageStats, SubmitResultPayload } from "./types.js";
+import type {
+  AgentDefinition,
+  PairReviewCycle,
+  PairReviewOutcome,
+  RunResult,
+  SessionConfig,
+  UsageStats,
+  SubmitResultPayload,
+} from "./types.js";
 import type { LedgerDatabase } from "./db/api.js";
 import { createTaskTools } from "./tools/index.js";
 import { resolveBuiltinTools } from "./tool-resolver.js";
@@ -65,6 +73,155 @@ export interface RunAgentSessionOptions {
   taskId?: string;
 }
 
+function mergeUsage(...statsList: UsageStats[]): UsageStats {
+  const total = emptyUsage();
+  for (const stats of statsList) {
+    total.input += stats.input;
+    total.output += stats.output;
+    total.cacheRead += stats.cacheRead;
+    total.cacheWrite += stats.cacheWrite;
+    total.cost += stats.cost;
+    total.contextTokens = Math.max(total.contextTokens, stats.contextTokens);
+    total.turns += stats.turns;
+  }
+  return total;
+}
+
+function uniqueFiles(...fileLists: string[][]): string[] {
+  return [...new Set(fileLists.flat())];
+}
+
+function buildReviewerTask(
+  originalTask: string,
+  currentResult: RunResult,
+  cycle: number,
+): string {
+  const blockers = currentResult.structuredResult?.blockers?.length
+    ? `\nOpen blockers already reported:\n- ${currentResult.structuredResult.blockers.join("\n- ")}\n`
+    : "";
+  const filesChanged = currentResult.filesChanged.length > 0
+    ? currentResult.filesChanged.map((file) => `- ${file}`).join("\n")
+    : "- (none reported)";
+  return `You are performing pair review cycle ${cycle}.
+
+Original task:
+${originalTask}
+
+Current specialist summary:
+${currentResult.structuredResult?.summary || currentResult.output}
+${blockers}
+Files changed:
+${filesChanged}
+
+Review this work for material issues only.
+
+If the work is ready, call submit_result with:
+- status: "completed"
+- summary: concise approval summary
+
+If material issues remain, call submit_result with:
+- status: "partial"
+- summary: concise review summary
+- blockers: actionable material issues the primary specialist must address
+
+Do not ask for more polish once no material benefit remains.`;
+}
+
+function buildRevisionTask(
+  originalTask: string,
+  previousResult: RunResult,
+  reviewerResult: RunResult,
+  cycle: number,
+): string {
+  const reviewerSummary = reviewerResult.structuredResult?.summary || reviewerResult.output;
+  const reviewerBlockers = reviewerResult.structuredResult?.blockers?.length
+    ? reviewerResult.structuredResult.blockers.map((blocker) => `- ${blocker}`).join("\n")
+    : "- Address the reviewer's material concerns.";
+
+  return `You are revising your previous work after pair review cycle ${cycle}.
+
+Original task:
+${originalTask}
+
+Your previous summary:
+${previousResult.structuredResult?.summary || previousResult.output}
+
+Reviewer summary:
+${reviewerSummary}
+
+Material issues to address:
+${reviewerBlockers}
+
+Revise only the material issues above. Avoid unnecessary churn.
+When the issues are addressed or you are blocked, call submit_result and stop.`;
+}
+
+function finalizePairReviewedResult(
+  currentResult: RunResult,
+  cycles: PairReviewCycle[],
+  outcome: PairReviewOutcome,
+): RunResult {
+  const usage = mergeUsage(
+    currentResult.usage,
+    ...cycles.flatMap((cycle) => [
+      cycle.reviewer.usage,
+      ...(cycle.revision ? [cycle.revision.usage] : []),
+    ]),
+  );
+  const filesChanged = uniqueFiles(
+    currentResult.filesChanged,
+    ...cycles.flatMap((cycle) => (cycle.revision ? [cycle.revision.filesChanged] : [])),
+  );
+
+  const result: RunResult = {
+    ...currentResult,
+    usage,
+    filesChanged,
+    pairReviewCycles: cycles,
+    pairReviewOutcome: outcome,
+  };
+
+  if (outcome === "approved") {
+    return result;
+  }
+
+  if (outcome === "reviewer_failed") {
+    const lastReviewer = cycles[cycles.length - 1]?.reviewer;
+    result.status = currentResult.status === "completed" ? "partial" : currentResult.status;
+    result.output = `${currentResult.output}\n\nPair review did not complete cleanly.`;
+    const structuredStatus = result.status === "partial" ? "partial" : "failed";
+    result.structuredResult = {
+      status: structuredStatus,
+      summary: result.output,
+      files_changed: filesChanged,
+      blockers: uniqueFiles(
+        currentResult.structuredResult?.blockers ?? [],
+        lastReviewer?.structuredResult?.blockers ?? [],
+      ),
+      recommended_followups: currentResult.structuredResult?.recommended_followups,
+    };
+    return result;
+  }
+
+  if (outcome === "max_rounds_reached") {
+    const lastReviewer = cycles[cycles.length - 1]?.reviewer;
+    result.status = "partial";
+    result.output = currentResult.output;
+    result.structuredResult = {
+      status: "partial",
+      summary: currentResult.structuredResult?.summary || currentResult.output,
+      files_changed: filesChanged,
+      blockers: [
+        ...(currentResult.structuredResult?.blockers ?? []),
+        ...(lastReviewer?.structuredResult?.blockers ?? []),
+      ],
+      recommended_followups: currentResult.structuredResult?.recommended_followups,
+    };
+  }
+
+  return result;
+}
+
 // ---------------------------------------------------------------------------
 // Shared singletons — created once per regista session
 // ---------------------------------------------------------------------------
@@ -90,7 +247,7 @@ export function disposeSharedServices() {
 // Run a single agent session
 // ---------------------------------------------------------------------------
 
-export async function runAgentSession(
+async function runSingleAgentSession(
   definition: AgentDefinition,
   task: string,
   cwd: string,
@@ -362,4 +519,101 @@ Task: ${task}`,
   }
 
   return result;
+}
+
+export async function runAgentSession(
+  definition: AgentDefinition,
+  task: string,
+  cwd: string,
+  config: SessionConfig,
+  signal: AbortSignal | undefined,
+  onUpdate: UpdateCallback | undefined,
+  options: RunAgentSessionOptions = {},
+): Promise<RunResult> {
+  const primaryResult = await runSingleAgentSession(
+    definition,
+    task,
+    cwd,
+    config,
+    signal,
+    onUpdate,
+    options,
+  );
+
+  if (!definition.review) {
+    return primaryResult;
+  }
+
+  if (primaryResult.status === "failed" || primaryResult.status === "aborted" || primaryResult.status === "timeout") {
+    return {
+      ...primaryResult,
+      pairReviewCycles: [],
+      pairReviewOutcome: "primary_failed",
+    };
+  }
+
+  const reviewDefinition: AgentDefinition = {
+    ...definition,
+    name: `${definition.name}/reviewer`,
+    model: definition.review.model,
+    tools: definition.review.tools,
+    thinking: definition.review.thinking,
+    systemPrompt: definition.review.systemPrompt,
+    review: null,
+  };
+
+  const cycles: PairReviewCycle[] = [];
+  let currentPrimary = primaryResult;
+
+  for (let cycle = 1; cycle <= definition.review.maxRounds; cycle++) {
+    const reviewerResult = await runSingleAgentSession(
+      reviewDefinition,
+      buildReviewerTask(task, currentPrimary, cycle),
+      cwd,
+      config,
+      signal,
+      onUpdate,
+      options,
+    );
+    const cycleRecord: PairReviewCycle = { reviewer: reviewerResult };
+    cycles.push(cycleRecord);
+
+    if (reviewerResult.status === "completed") {
+      return finalizePairReviewedResult(currentPrimary, cycles, "approved");
+    }
+
+    if (
+      reviewerResult.status === "failed"
+      || reviewerResult.status === "aborted"
+      || reviewerResult.status === "timeout"
+    ) {
+      return finalizePairReviewedResult(currentPrimary, cycles, "reviewer_failed");
+    }
+
+    if (cycle >= definition.review.maxRounds) {
+      return finalizePairReviewedResult(currentPrimary, cycles, "max_rounds_reached");
+    }
+
+    const revisionResult = await runSingleAgentSession(
+      definition,
+      buildRevisionTask(task, currentPrimary, reviewerResult, cycle),
+      cwd,
+      config,
+      signal,
+      onUpdate,
+      options,
+    );
+    cycleRecord.revision = revisionResult;
+    currentPrimary = revisionResult;
+
+    if (
+      revisionResult.status === "failed"
+      || revisionResult.status === "aborted"
+      || revisionResult.status === "timeout"
+    ) {
+      return finalizePairReviewedResult(revisionResult, cycles, "primary_failed");
+    }
+  }
+
+  return finalizePairReviewedResult(currentPrimary, cycles, "max_rounds_reached");
 }

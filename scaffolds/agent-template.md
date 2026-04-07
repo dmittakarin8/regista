@@ -2,6 +2,9 @@
 name: {{name}}
 description: {{description}}
 model: anthropic/claude-sonnet-4-6
+# Optional pair-review model:
+# review_model: provider/another-model-id
+# max_review_rounds: 1
 tools: read, write, edit, bash, grep, find
 thinking: medium
 ---

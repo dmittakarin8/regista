@@ -42,7 +42,8 @@ function loadConfig(cwd: string): OrchestratorConfig {
   try {
     if (fs.existsSync(configPath)) {
       const raw = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-      return { ...DEFAULT_CONFIG, ...raw };
+      const normalizedStyle = raw.distributionStyle ?? raw.delegationStyle;
+      return { ...DEFAULT_CONFIG, ...raw, distributionStyle: normalizedStyle, delegationStyle: normalizedStyle };
     }
   } catch { /* use defaults */ }
   return DEFAULT_CONFIG;
@@ -115,6 +116,20 @@ function formatRunResultForOrchestrator(result: RunResult): string {
     }
   }
 
+  if (result.pairReviewCycles?.length) {
+    lines.push("", `Pair review outcome: ${result.pairReviewOutcome || "unknown"}`);
+    for (const [index, cycle] of result.pairReviewCycles.entries()) {
+      lines.push(
+        `- Review cycle ${index + 1}: ${cycle.reviewer.agent} [${cycle.reviewer.status}] ${cycle.reviewer.structuredResult?.summary || cycle.reviewer.output}`,
+      );
+      if (cycle.revision) {
+        lines.push(
+          `- Revision ${index + 1}: ${cycle.revision.agent} [${cycle.revision.status}] ${cycle.revision.structuredResult?.summary || cycle.revision.output}`,
+        );
+      }
+    }
+  }
+
   return lines.join("\n");
 }
 
@@ -139,26 +154,26 @@ function getDistributionBudgetLimit(config: OrchestratorConfig): number {
   return config.maxDistributionsPerRootTask ?? config.maxDistributionsPerSession;
 }
 
-function resolveDelegationStyle(style: string | undefined): DelegationStyle {
+function resolveDistributionStyle(style: string | undefined): DelegationStyle {
   return style === "light" || style === "balanced" || style === "aggressive"
     ? style
     : "balanced";
 }
 
-function getDelegationPolicyLines(style: DelegationStyle): string[] {
+function getDistributionPolicyLines(style: DelegationStyle): string[] {
   const commonLines = [
     "Before acting on substantial work, decide whether it should be decomposed into specialist tasks.",
     "Prefer the `parallel` mode when the work can be split into independent subtasks that can finish without reading each other's outputs.",
     "Prefer the `chain` mode when later work depends directly on artifacts or decisions from an earlier specialist.",
-    "Keep each delegated task bounded and outcome-specific. Ask for one concrete change target or one clear output artifact, then stop.",
+    "Keep each distributed task bounded and outcome-specific. Ask for one concrete change target or one clear output artifact, then stop.",
     "Include complete handoff context: relevant paths, constraints, prior decisions, expected validation, and expected output files when applicable.",
-    "Do not delegate trivial single-step work that you can finish safely inline.",
+    "Do not distribute trivial single-step work that you can finish safely inline.",
   ];
 
   if (style === "light") {
     return [
       "Split work only when there is a clear domain or artifact boundary.",
-      "When delegating, prefer a small number of cleanly separated tasks rather than one broad handoff.",
+      "When distributing, prefer a small number of cleanly separated tasks rather than one broad handoff.",
       ...commonLines,
     ];
   }
@@ -166,15 +181,16 @@ function getDelegationPolicyLines(style: DelegationStyle): string[] {
   if (style === "aggressive") {
     return [
       "Default to decomposition for any request that spans multiple files, multiple skill domains, or implementation plus validation.",
-      "Prefer 2-4 small delegated tasks over 1 broad delegated task when the work naturally separates.",
+      "Prefer 2-4 small distributed tasks over 1 broad distributed task when the work naturally separates.",
       "Do not bundle implementation, tests, and review into one specialist run unless the change is genuinely tiny.",
+      "For broad analytical requests, split evidence gathering, pattern discovery, and recommendation synthesis into separate specialist workstreams when those seams are real.",
       ...commonLines,
     ];
   }
 
   return [
-    "For multi-step or multi-domain work, prefer decomposition over one broad delegated task.",
-    "Usually prefer 2-3 bounded delegated tasks over 1 large handoff when the work has natural seams.",
+    "For multi-step or multi-domain work, prefer decomposition over one broad distributed task.",
+    "Usually prefer 2-3 bounded distributed tasks over 1 large handoff when the work has natural seams.",
     "Avoid bundling implementation and validation into the same specialist task unless the change is small and tightly coupled.",
     ...commonLines,
   ];
@@ -210,6 +226,21 @@ function syncTaskResultToLedger(
     model: result.model,
     blockers: result.structuredResult?.blockers ?? [],
     recommendedFollowups: result.structuredResult?.recommended_followups ?? [],
+    pairReviewOutcome: result.pairReviewOutcome ?? null,
+    pairReviewCycles: result.pairReviewCycles?.map((cycle) => ({
+      reviewer: {
+        agent: cycle.reviewer.agent,
+        status: cycle.reviewer.status,
+        summary: cycle.reviewer.structuredResult?.summary || cycle.reviewer.output,
+      },
+      revision: cycle.revision
+        ? {
+          agent: cycle.revision.agent,
+          status: cycle.revision.status,
+          summary: cycle.revision.structuredResult?.summary || cycle.revision.output,
+        }
+        : null,
+    })) ?? [],
     filesChanged: result.filesChanged,
     steerAttempted: result.steerAttempted,
     errorMessage: result.errorMessage,
@@ -446,19 +477,21 @@ export default function regista(pi: ExtensionAPI) {
     });
 
     const chainLines = availableChains.map((name) => `- **${name}**`);
-    const delegationStyle = resolveDelegationStyle(config.delegationStyle);
-    const delegationPolicyLines = getDelegationPolicyLines(delegationStyle);
+    const distributionStyle = resolveDistributionStyle(
+      config.distributionStyle ?? config.delegationStyle,
+    );
+    const distributionPolicyLines = getDistributionPolicyLines(distributionStyle);
 
     const sections = [
       "## Regista — Agent Distribution",
       "",
       "You have access to specialist agents via the `distribute` tool. " +
-      "For substantial or domain-specific work, prefer delegating through `distribute` " +
+      "For substantial or domain-specific work, prefer distributing through `distribute` " +
       "rather than doing it directly. For quick, simple tasks you can handle inline. " +
       "Include ALL context in the task — the specialist has no memory of this conversation.",
       "",
-      `**Delegation style:** ${delegationStyle}`,
-      ...delegationPolicyLines.map((line) => `- ${line}`),
+      `**Distribution style:** ${distributionStyle}`,
+      ...distributionPolicyLines.map((line) => `- ${line}`),
       "",
       "**Available agents:**",
       ...agentLines,
@@ -526,7 +559,7 @@ export default function regista(pi: ExtensionAPI) {
     parent_task_id: Type.Optional(
       Type.String({
         description:
-          "Optional parent ledger task ID. New delegated tasks will be attached under this task while still counting against the same root task tree budget.",
+          "Optional parent ledger task ID. New distributed tasks will be attached under this task while still counting against the same root task tree budget.",
       }),
     ),
     continue_from_root_task_id: Type.Optional(
@@ -576,12 +609,12 @@ export default function regista(pi: ExtensionAPI) {
           ?? params.parallel.map((p: { agent: string }) => p.agent).join(", ");
 
         const parallelContainerId = ledgerDb.createTask({
-          title: `Parallel delegation: ${summarizeTask(parallelLabel)}`,
+          title: `Parallel distribution: ${summarizeTask(parallelLabel)}`,
           parentId: requestedParentTaskId,
           rootTaskId: existingRootTaskId,
           continuedFromRootTaskId: continuationSourceRootTaskId,
           rootRequestId,
-          summary: "Parallel delegation started",
+          summary: "Parallel distribution started",
           metadata: {
             mode: "parallel-container",
             task: params.task ?? null,
@@ -1109,6 +1142,28 @@ export default function regista(pi: ExtensionAPI) {
               ? `${followup.agent}: ${followup.reason} Suggested task: ${followup.task}`
               : `${followup.agent}: ${followup.reason}`;
             container.addChild(new Text(theme.fg("accent", `  ${detail}`), 0, 0));
+          }
+        }
+
+        if (r.pairReviewCycles?.length) {
+          container.addChild(new Spacer(1));
+          container.addChild(new Text(theme.fg("muted", "─── Pair Review ───"), 0, 0));
+          container.addChild(new Text(theme.fg("dim", `  Outcome: ${r.pairReviewOutcome || "unknown"}`), 0, 0));
+          for (const [index, cycle] of r.pairReviewCycles.entries()) {
+            const reviewerSummary = cycle.reviewer.structuredResult?.summary || cycle.reviewer.output;
+            container.addChild(new Text(
+              theme.fg("accent", `  Review ${index + 1}: ${cycle.reviewer.agent} [${cycle.reviewer.status}] ${reviewerSummary}`),
+              0,
+              0,
+            ));
+            if (cycle.revision) {
+              const revisionSummary = cycle.revision.structuredResult?.summary || cycle.revision.output;
+              container.addChild(new Text(
+                theme.fg("accent", `  Revision ${index + 1}: ${cycle.revision.agent} [${cycle.revision.status}] ${revisionSummary}`),
+                0,
+                0,
+              ));
+            }
           }
         }
 
