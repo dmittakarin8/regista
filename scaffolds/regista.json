@@ -1,0 +1,9 @@
+{
+  "wallClockTimeoutMs": 900000,
+  "idleTimeoutMs": 180000,
+  "steerGraceMs": 60000,
+  "maxDistributionsPerSession": 20,
+  "maxDistributionsPerRootTask": 20,
+  "delegationStyle": "balanced",
+  "agentTimeouts": {}
+}
